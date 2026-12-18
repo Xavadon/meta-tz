@@ -51,6 +51,8 @@ class LiveMonitor:
         }
         try:
             self._redis.hset(WORKERS_HASH_KEY, worker_id, json.dumps(payload, ensure_ascii=False))
+            if status == "running":
+                self._redis.expire(CRAWL_LOCK_KEY, 180)
             self._redis.publish(
                 PUBSUB_CHANNEL,
                 json.dumps({"type": "worker_state", "data": payload}, ensure_ascii=False),
@@ -87,11 +89,19 @@ class LiveMonitor:
         except Exception as exc:
             logger.debug("Monitor emit_event error: %s", exc)
 
-    def acquire_crawl_lock(self, ttl_seconds: int = 3000) -> bool:
+    def acquire_crawl_lock(self, ttl_seconds: int = 180) -> bool:
+        """Acquire lock with short heartbeat TTL (3 min) so a killed/OOM worker auto-releases quickly."""
         try:
             return bool(self._redis.set(CRAWL_LOCK_KEY, self._now_iso(), nx=True, ex=ttl_seconds))
         except Exception:
             return True
+
+    def refresh_crawl_lock(self, ttl_seconds: int = 180) -> None:
+        """Extend lock TTL while the worker is actively progressing through a batch."""
+        try:
+            self._redis.expire(CRAWL_LOCK_KEY, ttl_seconds)
+        except Exception:
+            pass
 
     def release_crawl_lock(self) -> None:
         try:
@@ -107,8 +117,21 @@ class LiveMonitor:
 
     def get_snapshot(self) -> dict[str, Any]:
         try:
+            now = datetime.now(timezone.utc)
             raw_workers = self._redis.hgetall(WORKERS_HASH_KEY)
-            workers = [json.loads(v) for v in raw_workers.values()]
+            workers = []
+            for v in raw_workers.values():
+                w = json.loads(v)
+                # If a running worker stopped heartbeating for > 3 min, mark it stale
+                if w.get("status") == "running" and w.get("updated_at"):
+                    try:
+                        updated = datetime.fromisoformat(w["updated_at"])
+                        if (now - updated).total_seconds() > 180:
+                            w["status"] = "stale"
+                            w["stage"] = "stale"
+                    except ValueError:
+                        pass
+                workers.append(w)
             raw_events = self._redis.lrange(EVENTS_LIST_KEY, 0, 50)
             events = [json.loads(v) for v in raw_events]
             return {

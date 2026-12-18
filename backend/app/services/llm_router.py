@@ -41,14 +41,48 @@ def compute_reviews_hash(
 
 def _extract_json_object(text: str) -> dict:
     cleaned = text.strip()
+    # Strip reasoning tags from models like Qwen / DeepSeek
+    cleaned = re.sub(r"<think>.*?</think>", "", cleaned, flags=re.S | re.I).strip()
     # Strip markdown code fences if present
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"\s*```$", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+
+    # Extract balanced top-level JSON object
     start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        cleaned = cleaned[start : end + 1]
-    return json.loads(cleaned)
+    if start == -1:
+        raise ValueError("No JSON object found in LLM output")
+
+    depth = 0
+    in_str = False
+    escape = False
+    end = -1
+    for i in range(start, len(cleaned)):
+        ch = cleaned[i]
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_str:
+            escape = True
+            continue
+        if ch == '"':
+            in_str = not in_str
+            continue
+        if not in_str:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+
+    candidate = cleaned[start : end + 1] if end != -1 else cleaned[start:]
+    try:
+        return json.loads(candidate)
+    except json.JSONDecodeError:
+        # Repair common free-model quirks: trailing commas before } or ]
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        return json.loads(repaired)
 
 
 @dataclass
@@ -194,6 +228,46 @@ class LLMRouter:
 
         raise RuntimeError("All LLM providers failed: " + " | ".join(errors))
 
+    def generate_json(self, prompt: str, *, max_retries_per_provider: int = 2) -> tuple[dict, str]:
+        """Call providers with retry + failover on BOTH network/rate-limit AND malformed JSON errors."""
+        providers = self._available_providers()
+        if not providers:
+            raise RuntimeError("No LLM API keys configured (GEMINI_API_KEY / GROQ_API_KEY / OPENROUTER_API_KEY)")
+
+        errors: list[str] = []
+        for name, fn in providers:
+            state = self._states[name]
+            if state.is_on_cooldown():
+                logger.info("Skipping LLM provider %s (on rate-limit cooldown)", name)
+                continue
+
+            for attempt in range(1, max_retries_per_provider + 1):
+                try:
+                    state.wait_rate_limit()
+                    raw_text = fn(prompt, json_mode=True)
+                    parsed = _extract_json_object(raw_text)
+                    if not isinstance(parsed, dict):
+                        raise ValueError("Parsed JSON root is not an object")
+                    return parsed, name
+                except Exception as exc:
+                    err_str = str(exc)
+                    is_rate_limit = "429" in err_str or "rate" in err_str.lower() or "quota" in err_str.lower()
+                    logger.warning(
+                        "LLM JSON provider %s failed (attempt %d/%d): %s",
+                        name,
+                        attempt,
+                        max_retries_per_provider,
+                        err_str[:200],
+                    )
+                    errors.append(f"{name}: {err_str[:120]}")
+                    if is_rate_limit:
+                        state.trip_cooldown(seconds=60.0)
+                        break
+                    if attempt < max_retries_per_provider:
+                        time.sleep(1.5 * attempt)
+
+        raise RuntimeError("All LLM providers failed to return valid JSON: " + " | ".join(errors))
+
     def summarize_reviews(
         self,
         game_title: str,
@@ -231,8 +305,7 @@ class LLMRouter:
             f"=== ОТЗЫВЫ ИГРОКОВ ===\n{user_block}"
         )
 
-        raw_text, provider = self.generate(prompt, json_mode=True)
-        parsed = _extract_json_object(raw_text)
+        parsed, provider = self.generate_json(prompt)
         return ReviewsSummaryResult(
             critic_pros=[str(x).strip() for x in (parsed.get("critic_pros") or []) if str(x).strip()][:5],
             critic_cons=[str(x).strip() for x in (parsed.get("critic_cons") or []) if str(x).strip()][:5],

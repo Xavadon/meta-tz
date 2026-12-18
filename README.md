@@ -18,14 +18,14 @@
    cp .env.example .env
    nano .env
    ```
-   Заполните `POSTGRES_PASSWORD`, `GEMINI_API_KEY`, `GROQ_API_KEY` (опционально `OPENROUTER_API_KEY` и `SITE_ADDRESS=ваш-домен.com` для авто-HTTPS через Caddy).
+   Заполните `POSTGRES_PASSWORD`, `GEMINI_API_KEY`, `GROQ_API_KEY` (опционально `OPENROUTER_API_KEY`). По умолчанию Caddy слушает только **порт 80** (`http://metacritic.minky24.dynv6.net`, `auto_https off`), порт 443 не занимается.
 
 2. Запустите все сервисы:
    ```bash
    docker compose up -d --build
    ```
 
-3. Откройте веб-интерфейс по адресу `http://<IP-сервера>/` (или `https://ваш-домен.com/`).
+3. Откройте веб-интерфейс по адресу `http://metacritic.minky24.dynv6.net/`.
    - Во вкладке **Live Мониторинг** можно нажать **«Запустить сбор сейчас»**, чтобы сразу загрузить первую пачку игр, не дожидаясь начала часа.
 
 ## Полезные заметки для VPS в Германии
